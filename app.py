@@ -28,6 +28,8 @@ AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 POSTS_URL = "https://api.linkedin.com/rest/posts"
+IMAGES_URL = "https://api.linkedin.com/rest/images"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB guard for uploads
 
 POST_HARD_LIMIT = 3000   # LinkedIn commentary limit
 CHUNK_LIMIT = 2950       # max size of each chunk we publish
@@ -371,7 +373,55 @@ def generate_post(topic: str) -> str:
 # --------------------------------------------------------------------------
 # LinkedIn publishing
 # --------------------------------------------------------------------------
-def publish_post(token: str, author_urn: str, text: str) -> requests.Response:
+def upload_image(token: str, owner_urn: str, data: bytes, content_type: str = "") -> str:
+    """Two-step LinkedIn image upload. Returns the image URN (urn:li:image:...)."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Linkedin-Version": LINKEDIN_VERSION,
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        init = requests.post(
+            f"{IMAGES_URL}?action=initializeUpload",
+            headers=headers,
+            json={"initializeUploadRequest": {"owner": owner_urn}},
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Image upload init network error: {exc}") from exc
+    if init.status_code not in (200, 201):
+        raise RuntimeError(f"Image upload init failed - HTTP {init.status_code}\n{init.text}")
+
+    value = init.json().get("value", {})
+    upload_url, image_urn = value.get("uploadUrl"), value.get("image")
+    if not upload_url or not image_urn:
+        raise RuntimeError(f"Unexpected init response: {init.text}")
+
+    try:
+        put = requests.put(
+            upload_url,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": content_type or "application/octet-stream",
+            },
+            timeout=120,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Image binary upload network error: {exc}") from exc
+    if put.status_code not in (200, 201):
+        raise RuntimeError(f"Image binary upload failed - HTTP {put.status_code}\n{put.text}")
+    return image_urn
+
+
+def publish_post(
+    token: str,
+    author_urn: str,
+    text: str,
+    image_urn: str = None,
+    alt_text: str = "",
+) -> requests.Response:
     headers = {
         "Authorization": f"Bearer {token}",
         "Linkedin-Version": LINKEDIN_VERSION,
@@ -390,6 +440,11 @@ def publish_post(token: str, author_urn: str, text: str) -> requests.Response:
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
+    if image_urn:
+        media = {"id": image_urn}
+        if alt_text.strip():
+            media["altText"] = alt_text.strip()[:4000]
+        body["content"] = {"media": media}
     return requests.post(POSTS_URL, headers=headers, json=body, timeout=REQUEST_TIMEOUT)
 
 
@@ -466,6 +521,23 @@ if "draft" in st.session_state:
             for i, chunk in enumerate(chunks, 1):
                 st.text(f"--- Post {i}/{len(chunks)} ({li_len(chunk):,} chars) ---\n{chunk}")
 
+    # ---- Optional image attachment ----
+    image_file = st.file_uploader(
+        "Attach an image (optional)",
+        type=["png", "jpg", "jpeg", "gif"],
+        key="post_image",
+    )
+    alt_text = ""
+    if image_file is not None:
+        if image_file.size > MAX_IMAGE_BYTES:
+            st.error(f"Image is too large ({image_file.size / 1024 / 1024:.1f} MB). Maximum is 10 MB.")
+            image_file = None
+        else:
+            st.image(image_file, width=300)
+            alt_text = st.text_input("Image description for accessibility (optional)", key="post_image_alt")
+            if len(chunks) > 1:
+                st.caption("The image will be attached to the first post (1/N) only.")
+
     if not connected:
         st.info("Connect LinkedIn above to enable publishing.")
 
@@ -477,9 +549,33 @@ if "draft" in st.session_state:
     ):
         final_chunks = split_into_linkedin_chunks(format_for_linkedin(draft))
         total = len(final_chunks)
+
+        image_urn = None
+        if image_file is not None:
+            try:
+                with st.spinner("Uploading image to LinkedIn..."):
+                    image_urn = upload_image(
+                        st.session_state["li_token"],
+                        st.session_state["li_urn"],
+                        image_file.getvalue(),
+                        image_file.type,
+                    )
+            except RuntimeError as exc:
+                st.error("Image upload failed - nothing was published.")
+                st.code(str(exc))
+                if "HTTP 401" in str(exc):
+                    st.warning("Your LinkedIn session expired. Click Disconnect, then connect again.")
+                st.stop()
+
         for i, chunk in enumerate(final_chunks, 1):
             try:
-                resp = publish_post(st.session_state["li_token"], st.session_state["li_urn"], chunk)
+                resp = publish_post(
+                    st.session_state["li_token"],
+                    st.session_state["li_urn"],
+                    chunk,
+                    image_urn=image_urn if i == 1 else None,
+                    alt_text=alt_text,
+                )
             except requests.RequestException as exc:
                 st.error(f"Post {i}/{total} failed - network error")
                 st.code(str(exc))
